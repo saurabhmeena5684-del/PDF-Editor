@@ -1,247 +1,78 @@
-/* =====================================================
-   PDF EDITOR — App.css (COMPLETE FILE)
-   ===================================================== */
+.app { height: 100vh; display: flex; flex-direction: column; }
 
-* {
-  box-sizing: border-box;
-  margin: 0;
-  padding: 0;
+/* ---------- upload ---------- */
+.dropzone {
+  margin: auto; width: min(560px, 92vw); padding: 56px 40px;
+  text-align: center; border: 1.5px dashed #3a3f47; border-radius: 16px;
+  background: #191c21; transition: border-color .2s, background .2s;
 }
-
-/* ============ APP LAYOUT ============ */
-.app-container {
-  min-height: 100vh;
-  padding: 16px;
-  background: #1a1a1a;
-  color: #fff;
+.dropzone.hot { border-color: #2f81f7; background: #16233a; }
+.dz-logo { font-size: 26px; font-weight: 700; margin-bottom: 10px; }
+.dropzone p { color: #9aa2ad; font-size: 14px; margin-bottom: 26px; }
+.dz-btn {
+  display: inline-block; padding: 11px 26px; border-radius: 8px; cursor: pointer;
+  background: linear-gradient(180deg, #3b8bff, #2f6fe0); color: #fff; font-weight: 600; font-size: 14px;
+  box-shadow: 0 4px 14px rgba(47,129,247,.35);
 }
+.dz-hint { display: block; margin-top: 12px; color: #6b7280; font-size: 12px; }
 
-/* ============ UPLOAD SCREEN ============ */
-.upload-section {
-  max-width: 640px;
-  margin: 60px auto;
-  text-align: center;
-  padding: 48px 32px;
-  background: #2a2a2a;
-  border-radius: 12px;
-  border: 2px dashed #555;
-}
+/* ---------- editor layout ---------- */
+.editor-root { height: 100vh; display: flex; flex-direction: column; }
 
-.upload-section h1 {
-  margin-bottom: 12px;
-  color: #fff;
-  font-size: 28px;
-}
-
-.upload-section p {
-  color: #aaa;
-  margin-bottom: 24px;
-}
-
-.upload-section input[type="file"] {
-  display: none;
-}
-
-.upload-btn {
-  display: inline-block;
-  padding: 12px 28px;
-  background: #007bff;
-  color: #fff;
-  border: none;
-  border-radius: 6px;
-  cursor: pointer;
-  font-size: 16px;
-  transition: background 0.2s;
-}
-
-.upload-btn:hover {
-  background: #0056b3;
-}
-
-/* ============ TOOLBAR ============ */
+/* ---------- toolbar ---------- */
 .toolbar {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  padding: 10px 16px;
-  background: #2a2a2a;
-  border-radius: 8px;
-  margin-bottom: 12px;
-  flex-wrap: wrap;
-  position: sticky;
-  top: 10px;
-  z-index: 100;
-  box-shadow: 0 2px 10px rgba(0, 0, 0, 0.5);
+  display: flex; align-items: center; gap: 10px; flex-wrap: wrap;
+  padding: 8px 12px; background: #1b1e24; border-bottom: 1px solid #2a2e36;
+  z-index: 50; user-select: none;
+}
+.tb-group { display: flex; align-items: center; gap: 4px; padding: 0 10px; border-right: 1px solid #2a2e36; }
+.tb-group:last-child { border-right: none; }
+.tb-right { margin-left: auto; }
+.tb-btn {
+  display: inline-flex; align-items: center; gap: 6px;
+  padding: 7px 10px; border-radius: 7px; border: 1px solid transparent;
+  background: transparent; color: #cfd4da; cursor: pointer; font-size: 12.5px;
+  transition: background .15s, color .15s, border-color .15s;
+}
+.tb-btn:hover { background: #262a31; color: #fff; }
+.tb-btn.on { background: #2f81f7; color: #fff; border-color: #2f81f7; box-shadow: 0 2px 8px rgba(47,129,247,.4); }
+.tb-btn:disabled { opacity: .35; cursor: default; }
+.tb-btn.save { background: #23a55a; color: #fff; font-weight: 600; }
+.tb-btn.save:hover { background: #1d8f4e; }
+.tb-zoom { min-width: 52px; text-align: center; font-size: 12.5px; color: #9aa2ad; font-variant-numeric: tabular-nums; }
+.tb-ocr { font-size: 12px; color: #9aa2ad; }
+.toolbar input[type="color"] { width: 28px; height: 28px; border: 1px solid #2a2e36; border-radius: 6px; background: #22262c; cursor: pointer; padding: 2px; }
+.toolbar input[type="range"] { width: 80px; accent-color: #2f81f7; }
+.toolbar select, .toolbar input[type="number"] {
+  background: #22262c; color: #e6e8eb; border: 1px solid #2a2e36; border-radius: 6px;
+  padding: 5px 6px; font-size: 12px;
+}
+.toolbar input[type="number"] { width: 56px; }
+
+/* ---------- canvas area ---------- */
+.canvas-area { flex: 1; overflow: auto; display: flex; justify-content: center; padding: 28px; background: #101215; }
+.pdf-wrap { position: relative; background: #fff; box-shadow: 0 8px 40px rgba(0,0,0,.6); flex: none; }
+.layer { display: block; }
+.layer.abs { position: absolute; top: 0; left: 0; pointer-events: none; }
+
+/* ---------- inline text edit ---------- */
+.inline-edit { position: absolute; z-index: 40; }
+.inline-edit input {
+  width: 100%; border: 2px solid #2f81f7; border-radius: 3px; outline: none;
+  background: rgba(255,255,255,.97); color: #000; padding: 2px 6px;
+  box-shadow: 0 4px 16px rgba(47,129,247,.35); line-height: 1.25;
 }
 
-.toolbar-group {
-  display: flex;
-  align-items: center;
-  gap: 4px;
-  padding: 0 8px;
-  border-right: 1px solid #444;
+/* ---------- status / loading ---------- */
+.statusbar {
+  display: flex; gap: 18px; align-items: center;
+  padding: 6px 14px; background: #1b1e24; border-top: 1px solid #2a2e36;
+  font-size: 11.5px; color: #8b93a0;
 }
-
-.toolbar-group:last-child {
-  border-right: none;
+.statusbar .hint { flex: 1; text-align: center; color: #6f7784; }
+.overlay-load {
+  position: fixed; inset: 0; z-index: 100; display: flex; align-items: center; justify-content: center;
+  gap: 14px; background: rgba(10,12,15,.75); backdrop-filter: blur(3px); font-size: 15px;
 }
-
-.tool-btn {
-  padding: 8px 12px;
-  background: #3a3a3a;
-  color: #fff;
-  border: 1px solid #444;
-  border-radius: 4px;
-  cursor: pointer;
-  font-size: 13px;
-  transition: all 0.15s;
-  display: flex;
-  align-items: center;
-  gap: 4px;
-  white-space: nowrap;
-}
-
-.tool-btn:hover {
-  background: #4a4a4a;
-}
-
-.tool-btn.active {
-  background: #007bff;
-  border-color: #007bff;
-}
-
-.tool-btn.primary {
-  background: #28a745;
-  border-color: #28a745;
-  font-weight: 600;
-}
-
-.tool-btn.primary:hover {
-  background: #218838;
-}
-
-.tool-btn:disabled {
-  opacity: 0.4;
-  cursor: not-allowed;
-}
-
-.zoom-display {
-  padding: 4px 10px;
-  background: #1a1a1a;
-  border-radius: 4px;
-  font-size: 13px;
-  min-width: 56px;
-  text-align: center;
-}
-
-.page-info {
-  padding: 4px 10px;
-  font-size: 13px;
-  color: #aaa;
-  white-space: nowrap;
-}
-
-.toolbar input[type="color"] {
-  width: 32px;
-  height: 32px;
-  padding: 2px;
-  border: 1px solid #444;
-  border-radius: 4px;
-  background: #3a3a3a;
-  cursor: pointer;
-}
-
-/* ============ EDITOR AREA ============ */
-.editor-container {
-  display: flex;
-  justify-content: center;
-  padding: 20px 0;
-}
-
-.pdf-wrapper {
-  position: relative;
-  background: #fff;
-  box-shadow: 0 4px 24px rgba(0, 0, 0, 0.6);
-  display: inline-block;
-}
-
-.pdf-canvas {
-  display: block;
-}
-
-.edit-canvas,
-.draw-canvas {
-  position: absolute;
-  top: 0;
-  left: 0;
-  pointer-events: none;
-}
-
-/* ============ TEXT LAYER ============ */
-.text-layer {
-  position: absolute;
-  top: 0;
-  left: 0;
-  pointer-events: none;
-  overflow: hidden;
-}
-
-.text-layer span {
-  position: absolute;
-  white-space: pre;
-  color: transparent;
-  line-height: 1;
-  pointer-events: none;
-  user-select: none;
-}
-
-/* ============ HOVER BOX (select tool) ============ */
-.hover-box {
-  position: absolute;
-  border: 1px solid rgba(0, 123, 255, 0.7);
-  background: rgba(0, 123, 255, 0.08);
-  pointer-events: none;
-  z-index: 5;
-}
-
-/* ============ TEXT EDIT INPUT ============ */
-.text-edit-input {
-  position: absolute;
-  border: 2px solid #007bff;
-  background: rgba(255, 255, 255, 0.97);
-  padding: 2px 6px;
-  outline: none;
-  z-index: 1000;
-  box-shadow: 0 2px 10px rgba(0, 123, 255, 0.35);
-  border-radius: 2px;
-  line-height: 1.2;
-}
-
-/* ============ LOADING OVERLAY ============ */
-.loading-overlay {
-  position: fixed;
-  inset: 0;
-  background: rgba(0, 0, 0, 0.8);
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  z-index: 9999;
-  font-size: 18px;
-  color: #fff;
-}
-
-.spinner {
-  width: 40px;
-  height: 40px;
-  border: 4px solid #333;
-  border-top-color: #007bff;
-  border-radius: 50%;
-  animation: spin 1s linear infinite;
-  margin-right: 16px;
-}
-
-@keyframes spin {
-  to {
-    transform: rotate(360deg);
-  }
-}
+.spin { width: 26px; height: 26px; border: 3px solid #2a2e36; border-top-color: #2f81f7; border-radius: 50%; animation: sp 0.9s linear infinite; }
+@keyframes sp { to { transform: rotate(360deg); } }

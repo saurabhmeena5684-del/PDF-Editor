@@ -1,808 +1,621 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import * as pdfjsLib from "pdfjs-dist";
-import { PDFDocument, rgb, StandardFonts } from "pdf-lib";
-import Tesseract from "tesseract.js";
+import Toolbar from "./Toolbar";
+import { useHistory } from "./hooks";
+import { getOcrWorker, killOcrWorker, processOcr, runOcrPasses } from "./ocr";
+import { drawAnnotation, drawEdit, drawHoverBox, drawSelection } from "./render";
+import { exportPdf } from "./save";
+import { bboxOf, clamp, getDpr, hitHandle, hitObject, mapPdfFontToWeb, moveObject, resizeObject, uid } from "./utils";
+import type { Annotation, Box, DocState, EditSession, Pt, StrokeObj, TextItem, ToolId } from "./types";
 
 pdfjsLib.GlobalWorkerOptions.workerSrc = new URL(
   "pdfjs-dist/build/pdf.worker.min.mjs",
   import.meta.url
 ).toString();
 
-/* ================= TYPES ================= */
+const NATIVE_MIN_ITEMS = 40;
 
-interface Props {
-  file: File;
-  onReset: () => void;
-}
+type Action =
+  | { kind: "stroke"; obj: StrokeObj }
+  | { kind: "shape"; obj: Annotation; anchor: Pt }
+  | { kind: "move"; id: string; start: Pt; orig: Annotation; cur?: Annotation }
+  | { kind: "resize"; id: string; handle: string; orig: Annotation; cur?: Annotation }
+  | { kind: "pan"; sx: number; sy: number; ox: number; oy: number };
 
-interface TextItem {
-  id: string;
-  str: string;
-  pdfX: number;
-  pdfY: number;
-  pdfFontSize: number;
-  pdfWidth: number;
-  viewportX: number;
-  viewportY: number;
-  viewportFontSize: number;
-  width: number;
-  fontName: string;
-  color: string;
-  pageIndex: number;
-  isOcr?: boolean;
-}
-
-interface OcrWord { text: string; x: number; yTop: number; w: number; h: number; }
-
-interface TextEdit {
-  itemId: string;
-  pageIndex: number;
-  originalText: string;
-  newText: string;
-  pdfX: number;
-  pdfY: number;
-  pdfFontSize: number;
-  pdfWidth: number;
-  fontName: string;
-  color: string;
-}
-
-interface Stroke {
-  points: { x: number; y: number }[];
-  color: string;
-  width: number;
-  opacity: number;
-  pageIndex: number;
-}
-
-interface Shape { x: number; y: number; w: number; h: number; color: string; pageIndex: number; }
-
-interface DocState { edits: TextEdit[]; strokes: Stroke[]; shapes: Shape[]; }
-
-type Tool = "select" | "pan" | "draw" | "highlight" | "shape";
-
-/* ================= HELPERS ================= */
-
-const mapPdfFontToWeb = (fontName: string): string => {
-  const clean = fontName.replace(/^[A-Z]{6}\+/, "").toLowerCase();
-  if (clean.includes("times")) return "Times New Roman";
-  if (clean.includes("arial") || clean.includes("helvetic")) return "Arial";
-  if (clean.includes("courier")) return "Courier New";
-  if (clean.includes("georgia")) return "Georgia";
-  if (clean.includes("calibri")) return "Calibri";
-  if (clean.includes("verdana")) return "Verdana";
-  if (clean.includes("tahoma")) return "Tahoma";
-  if (clean.includes("cambria")) return "Cambria";
-  if (clean.includes("garamond")) return "Garamond";
-  if (clean.includes("palatino")) return "Palatino Linotype";
-  return "Times New Roman";
-};
-
-const hexToRgb = (hex: string) => {
-  const r = /^#?([a-f\d]{2})([a-f\d]{2})([a-f\d]{2})$/i.exec(hex);
-  return r
-    ? rgb(parseInt(r[1], 16) / 255, parseInt(r[2], 16) / 255, parseInt(r[3], 16) / 255)
-    : rgb(0, 0, 0);
-};
-
-const getDpr = () => Math.max(1, window.devicePixelRatio || 1);
-
-const extractOcrWords = (data: any) => {
-  const out: { text: string; x0: number; y0: number; x1: number; y1: number; conf: number }[] = [];
-  const push = (w: any) => {
-    if (w && w.bbox && typeof w.text === "string" && w.text.trim()) {
-      out.push({
-        text: w.text.trim(),
-        x0: w.bbox.x0, y0: w.bbox.y0, x1: w.bbox.x1, y1: w.bbox.y1,
-        conf: typeof w.confidence === "number" ? w.confidence : 90,
-      });
-    }
-  };
-  if (Array.isArray(data.blocks) && data.blocks.length) {
-    data.blocks.forEach((b: any) =>
-      (b.paragraphs || []).forEach((p: any) => (p.lines || []).forEach((l: any) => (l.words || []).forEach(push)))
-    );
-    if (out.length === 0) {
-      data.blocks.forEach((b: any) => (b.lines || []).forEach((l: any) => (l.words || []).forEach(push)));
-    }
-  }
-  if (out.length === 0 && Array.isArray(data.words) && data.words.length) data.words.forEach(push);
-  if (out.length === 0 && typeof data.hocr === "string" && data.hocr.length) {
-    try {
-      const doc = new DOMParser().parseFromString(data.hocr, "text/html");
-      doc.querySelectorAll(".ocr_word").forEach((el) => {
-        const title = el.getAttribute("title") || "";
-        const m = /bbox\s+(\d+)\s+(\d+)\s+(\d+)\s+(\d+)/.exec(title);
-        const txt = (el.textContent || "").trim();
-        if (m && txt) out.push({ text: txt, x0: +m[1], y0: +m[2], x1: +m[3], y1: +m[4], conf: 90 });
-      });
-    } catch (e) {
-      console.warn("hOCR parse failed", e);
-    }
-  }
-  return out;
-};
-
-/* ================= COMPONENT ================= */
+interface Props { file: File; onReset: () => void; }
 
 export default function PdfEditor({ file, onReset }: Props) {
-  const pdfCanvasRef = useRef<HTMLCanvasElement>(null);
-  const editCanvasRef = useRef<HTMLCanvasElement>(null);
-  const drawCanvasRef = useRef<HTMLCanvasElement>(null);
-  const textLayerRef = useRef<HTMLDivElement>(null);
-
+  const baseRef = useRef<HTMLCanvasElement>(null);
+  const annRef = useRef<HTMLCanvasElement>(null);
+  const overlayRef = useRef<HTMLCanvasElement>(null);
+  const wrapRef = useRef<HTMLDivElement>(null);
   const renderTaskRef = useRef<any>(null);
-  const ocrWorkerRef = useRef<any>(null);
-  const ocrCacheRef = useRef<Record<number, OcrWord[]>>({});
-  const textSpansRef = useRef<Record<string, HTMLSpanElement>>({});
+  const loadTaskRef = useRef<any>(null);
+  const actionRef = useRef<Action | null>(null);
   const textItemsRef = useRef<TextItem[]>([]);
-  const docRef = useRef<DocState>({ edits: [], strokes: [], shapes: [] });
-  const activeToolRef = useRef<Tool>("select");
+  const ocrCacheRef = useRef<Record<number, TextItem[]>>({});
+  const rafRef = useRef(0);
+  const v1Ref = useRef<any>(null);
+  const seqRef = useRef(0); /* zoom-race guard */
 
   const [pdfDoc, setPdfDoc] = useState<pdfjsLib.PDFDocumentProxy | null>(null);
-  const [currentPage, setCurrentPage] = useState(1);
-  const [totalPages, setTotalPages] = useState(0);
+  const [page, setPage] = useState(1);
+  const [pages, setPages] = useState(0);
   const [scale, setScale] = useState(1.5);
-  const [activeTool, setActiveTool] = useState<Tool>("select");
-  const [editingText, setEditingText] = useState<TextItem | null>(null);
-  const [editValue, setEditValue] = useState("");
-  const [hoverItem, setHoverItem] = useState<TextItem | null>(null);
-
-  /* ===== UNDO / REDO ===== */
-  const [doc, setDoc] = useState<DocState>({ edits: [], strokes: [], shapes: [] });
-  const [hist, setHist] = useState<DocState[]>([{ edits: [], strokes: [], shapes: [] }]);
-  const [hi, setHi] = useState(0);
-
-  const [currentStroke, setCurrentStroke] = useState<Stroke | null>(null);
-  const [currentShape, setCurrentShape] = useState<Shape | null>(null);
-  const [shapeStart, setShapeStart] = useState<{ x: number; y: number } | null>(null);
-  const [isPanning, setIsPanning] = useState(false);
-  const [panOffset, setPanOffset] = useState({ x: 0, y: 0 });
-  const [panStart, setPanStart] = useState({ x: 0, y: 0 });
-  const [isDrawing, setIsDrawing] = useState(false);
+  const [tool, setTool] = useState<ToolId>("select");
+  const [color, setColor] = useState("#e02020");
+  const [strokePx, setStrokePx] = useState(2);
+  const [textFont, setTextFont] = useState("Times New Roman");
+  const [textSize, setTextSize] = useState(10);
+  const [selectedId, setSelectedId] = useState<string | null>(null);
+  const [hoverBox, setHoverBox] = useState<Box | null>(null);
+  const [editing, setEditing] = useState<EditSession | null>(null);
+  const [inputVal, setInputVal] = useState("");
+  const [pan, setPan] = useState({ x: 0, y: 0 });
   const [loading, setLoading] = useState(false);
-  const [statusMsg, setStatusMsg] = useState("");
+  const [status, setStatus] = useState("");
   const [ocrCount, setOcrCount] = useState(0);
-  const [ocrError, setOcrError] = useState("");
-  const [drawColor, setDrawColor] = useState("#ff0000");
-  const [highlightColor, setHighlightColor] = useState("#ffff00");
-  const [shapeColor, setShapeColor] = useState("#0000ff");
+  const [debug, setDebug] = useState(false);
 
-  useEffect(() => { docRef.current = doc; }, [doc]);
+  const history = useHistory<DocState>({ edits: [], objects: [] });
+  const doc = history.value;
+
+  const docRef = useRef(doc);
+  const scaleRef = useRef(scale);
+  const pageRef = useRef(page);
+  const toolRef = useRef(tool);
+  const selRef = useRef(selectedId);
+  const hoverRef = useRef(hoverBox);
+  const editRef = useRef(editing);
+  const inputValRef = useRef(inputVal);
+  const colorRef = useRef(color);
+  const textSizeRef = useRef(textSize);
+  const fontNameRef = useRef(textFont);
+  const debugRef = useRef(debug);
+
+  useEffect(() => { docRef.current = doc; requestRedraw(); }, [doc]);
+  useEffect(() => { scaleRef.current = scale; }, [scale]);
+  useEffect(() => { pageRef.current = page; setSelectedId(null); setEditing(null); setHoverBox(null); }, [page]);
+  useEffect(() => { toolRef.current = tool; setHoverBox(null); actionRef.current = null; requestRedraw(); }, [tool]);
+  useEffect(() => { selRef.current = selectedId; requestRedraw(); }, [selectedId]);
+  useEffect(() => { hoverRef.current = hoverBox; requestRedraw(); }, [hoverBox]);
+  useEffect(() => { editRef.current = editing; }, [editing]);
+  useEffect(() => { inputValRef.current = inputVal; }, [inputVal]);
+  useEffect(() => { colorRef.current = color; }, [color]);
+  useEffect(() => { textSizeRef.current = textSize; }, [textSize]);
+  useEffect(() => { fontNameRef.current = textFont; }, [textFont]);
+  useEffect(() => { debugRef.current = debug; requestRedraw(); }, [debug]);
   useEffect(() => {
-    activeToolRef.current = activeTool;
-    if (activeTool !== "select") setHoverItem(null);
-  }, [activeTool]);
+    if (selectedId && !doc.objects.some((o) => o.id === selectedId)) setSelectedId(null);
+  }, [doc, selectedId]);
 
-  const commit = (next: DocState) => {
-    setDoc(next);
-    setHist((h) => [...h.slice(0, hi + 1), next]);
-    setHi(hi + 1);
-  };
-  const undo = useCallback(() => {
-    if (hi <= 0) return;
-    const ni = hi - 1;
-    setHi(ni);
-    setDoc(hist[ni]);
-  }, [hi, hist]);
-  const redo = useCallback(() => {
-    if (hi >= hist.length - 1) return;
-    const ni = hi + 1;
-    setHi(ni);
-    setDoc(hist[ni]);
-  }, [hi, hist]);
-
-  /* ===== KEYBOARD SHORTCUTS (Undo/Redo + ESC) ===== */
+  /* ---------- load / cleanup ---------- */
   useEffect(() => {
-    const onKey = (e: KeyboardEvent) => {
-      const tag = (e.target as HTMLElement).tagName;
-
-      /* ESC — input band karo / selection clear karo */
-      if (e.key === "Escape") {
-        if (editingText) {
-          setEditingText(null);
-          setEditValue("");
-        } else if (tag !== "INPUT") {
-          setHoverItem(null);
-        }
-        return;
-      }
-
-      if (tag === "INPUT" || tag === "TEXTAREA") return;
-      if ((e.ctrlKey || e.metaKey) && !e.shiftKey && e.key.toLowerCase() === "z") { e.preventDefault(); undo(); }
-      if ((e.ctrlKey || e.metaKey) && (e.key.toLowerCase() === "y" || (e.shiftKey && e.key.toLowerCase() === "z"))) { e.preventDefault(); redo(); }
-    };
-    window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
-  }, [undo, redo, editingText]);
-
-  /* ===== span visibility sync ===== */
-  useEffect(() => {
-    const editedIds = new Set(doc.edits.map((e) => e.itemId));
-    Object.entries(textSpansRef.current).forEach(([id, span]) => {
-      span.style.display = editedIds.has(id) ? "none" : "";
-    });
-  }, [doc]);
-
-  /* ============ LOAD PDF ============ */
-  useEffect(() => {
-    let cancelled = false;
-    const loadPdf = async () => {
+    let dead = false;
+    (async () => {
+      setLoading(true); setStatus("Loading PDF...");
       try {
-        setLoading(true);
-        setStatusMsg("Loading PDF...");
-        const buffer = await file.arrayBuffer();
-        const pdf = await pdfjsLib.getDocument({ data: new Uint8Array(buffer) }).promise;
-        if (cancelled) return;
-        setPdfDoc(pdf);
-        setTotalPages(pdf.numPages);
-        setCurrentPage(1);
-      } catch (err) {
-        console.error("PDF load error:", err);
-        alert("Failed to load PDF");
+        const buf = await file.arrayBuffer();
+        const task = pdfjsLib.getDocument({ data: new Uint8Array(buf) });
+        const pdf = await task.promise;
+        if (dead) { task.destroy(); return; }
+        loadTaskRef.current = task;
+        setPdfDoc(pdf); setPages(pdf.numPages); setPage(1);
+      } catch (e) {
+        console.error(e); alert("Failed to load PDF");
       } finally {
-        if (!cancelled) { setLoading(false); setStatusMsg(""); }
+        if (!dead) { setLoading(false); setStatus(""); }
       }
-    };
-    loadPdf();
-    return () => { cancelled = true; };
+    })();
+    return () => { dead = true; };
   }, [file]);
 
-  const getOcrWorker = async () => {
-    if (!ocrWorkerRef.current) ocrWorkerRef.current = await Tesseract.createWorker("eng");
-    return ocrWorkerRef.current;
-  };
-  useEffect(() => () => { if (ocrWorkerRef.current) ocrWorkerRef.current.terminate(); }, []);
-
-  /* ============ REDRAW EDITS ============ */
-  const redrawEdits = useCallback(() => {
-    const canvas = editCanvasRef.current;
-    if (!canvas) return;
-    const ctx = canvas.getContext("2d");
-    if (!ctx) return;
-    const dpr = getDpr();
-    ctx.setTransform(1, 0, 0, 1, 0, 0);
-    ctx.clearRect(0, 0, canvas.width, canvas.height);
-    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-
-    for (const edit of docRef.current.edits) {
-      if (edit.pageIndex !== currentPage - 1) continue;
-      const vx = edit.pdfX * scale;
-      const vy = edit.pdfY * scale;
-      const fs = edit.pdfFontSize * scale;
-      const ow = edit.pdfWidth * scale;
-
-      const family = `"${mapPdfFontToWeb(edit.fontName)}", serif`;
-      ctx.font = `${fs}px ${family}`;
-
-      ctx.fillStyle = "#ffffff";
-      ctx.fillRect(vx - 2, vy - fs - 3, ow + 4, fs + 7);
-
-      ctx.fillStyle = edit.color;
-      ctx.textBaseline = "alphabetic";
-      ctx.fillText(edit.newText, vx, vy);
+  useEffect(() => () => {
+    if (loadTaskRef.current) {
+      loadTaskRef.current.destroy().catch(() => undefined);
+      loadTaskRef.current = null;
     }
-  }, [currentPage, scale]);
+    killOcrWorker();
+  }, []);
 
-  /* ============ REDRAW STROKES + SHAPES ============ */
-  const redrawStrokes = useCallback(() => {
-    const canvas = drawCanvasRef.current;
-    if (!canvas) return;
-    const ctx = canvas.getContext("2d");
-    if (!ctx) return;
-    const dpr = getDpr();
+  const U = useCallback((p: Pt): Pt => {
+    const v1 = v1Ref.current;
+    if (!v1) return p;
+    const r = v1.convertToPdfPoint(p.x, p.y);
+    return { x: r[0], y: r[1] };
+  }, []);
+
+  const attachUser = useCallback((o: Annotation): Annotation => {
+    switch (o.type) {
+      case "draw":
+      case "highlight":
+        return { ...o, u: o.points.map(U) };
+      case "rect":
+      case "ellipse": {
+        const bl = U({ x: o.x, y: o.y + o.h });
+        const tr = U({ x: o.x + o.w, y: o.y });
+        return { ...o, u: { x: bl.x, y: bl.y, w: Math.abs(tr.x - bl.x), h: Math.abs(bl.y - tr.y) } };
+      }
+      case "line":
+      case "arrow": {
+        const a = U({ x: o.x1, y: o.y1 });
+        const b = U({ x: o.x2, y: o.y2 });
+        return { ...o, u: { x1: a.x, y1: a.y, x2: b.x, y2: b.y } };
+      }
+      case "text":
+        return { ...o, u: U({ x: o.x, y: o.y }) };
+    }
+  }, [U]);
+
+  /* ---------- redraw pipeline ---------- */
+  const redrawAnnotations = useCallback(() => {
+    const cv = annRef.current; if (!cv) return;
+    const ctx = cv.getContext("2d"); if (!ctx) return;
+    const dpr = getDpr(), s = scaleRef.current, pi = pageRef.current - 1;
     ctx.setTransform(1, 0, 0, 1, 0, 0);
-    ctx.clearRect(0, 0, canvas.width, canvas.height);
+    ctx.clearRect(0, 0, cv.width, cv.height);
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    for (const e of docRef.current.edits) if (e.pageIndex === pi) drawEdit(ctx, e, s);
+    for (const o of docRef.current.objects) if (o.pageIndex === pi) drawAnnotation(ctx, o, s);
+  }, []);
+
+  const redrawOverlay = useCallback(() => {
+    const cv = overlayRef.current; if (!cv) return;
+    const ctx = cv.getContext("2d"); if (!ctx) return;
+    const dpr = getDpr(), s = scaleRef.current, pi = pageRef.current - 1;
+    ctx.setTransform(1, 0, 0, 1, 0, 0);
+    ctx.clearRect(0, 0, cv.width, cv.height);
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
 
-    const pageIdx = currentPage - 1;
-    const drawStroke = (s: Stroke) => {
-      if (s.points.length < 2) return;
-      ctx.globalAlpha = s.opacity;
-      ctx.strokeStyle = s.color;
-      ctx.lineWidth = s.width;
-      ctx.lineCap = "round";
-      ctx.lineJoin = "round";
-      ctx.beginPath();
-      ctx.moveTo(s.points[0].x, s.points[0].y);
-      for (let i = 1; i < s.points.length; i++) ctx.lineTo(s.points[i].x, s.points[i].y);
-      ctx.stroke();
-      ctx.globalAlpha = 1;
-    };
-    docRef.current.strokes.forEach((s) => { if (s.pageIndex === pageIdx) drawStroke(s); });
-    if (currentStroke && currentStroke.pageIndex === pageIdx) drawStroke(currentStroke);
+    /* ===== DEBUG VALIDATOR: ID + TEXT + PDF coords + SCREEN coords ===== */
+    if (debugRef.current) {
+      ctx.save();
+      ctx.lineWidth = 1;
+      ctx.font = "8px monospace";
+      for (const t of textItemsRef.current) {
+        if (t.pageIndex !== pi) continue;
+        const w = t.pageWidth > 0 ? t.pageWidth : t.str.length * t.fontSize * 0.5;
+        const sx = t.pageX * s, sy = (t.pageY - t.fontSize) * s;
+        const col = t.isOcr ? "rgba(0,190,90,0.95)" : "rgba(255,140,0,0.95)";
+        ctx.strokeStyle = col;
+        ctx.fillStyle = col;
+        ctx.strokeRect(sx, sy, w * s, t.pageHeight * s);
+        ctx.fillText(`${t.id} "${t.str.slice(0, 12)}"`, sx, sy - 9);
+        ctx.fillText(`pdf(${t.pageX.toFixed(1)},${t.pageY.toFixed(1)}) scr(${sx.toFixed(1)},${sy.toFixed(1)})`, sx, sy + t.pageHeight * s + 8);
+      }
+      ctx.restore();
+    }
 
-    const drawShape = (sh: Shape) => {
-      ctx.strokeStyle = sh.color;
-      ctx.lineWidth = 2;
-      ctx.strokeRect(sh.x, sh.y, sh.w, sh.h);
-    };
-    docRef.current.shapes.forEach((sh) => { if (sh.pageIndex === pageIdx) drawShape(sh); });
-    if (currentShape && currentShape.pageIndex === pageIdx) drawShape(currentShape);
-  }, [currentPage, currentStroke, currentShape]);
+    const a = actionRef.current;
+    if (a?.kind === "stroke" || a?.kind === "shape") drawAnnotation(ctx, a.obj, s);
+    if (a && (a.kind === "move" || a.kind === "resize") && a.cur) {
+      drawAnnotation(ctx, a.cur, s);
+      drawSelection(ctx, a.cur, s);
+    } else if (selRef.current) {
+      const o = docRef.current.objects.find((x) => x.id === selRef.current);
+      if (o && o.pageIndex === pi) drawSelection(ctx, o, s);
+    }
+    if (!a && hoverRef.current && toolRef.current === "select") drawHoverBox(ctx, hoverRef.current, s);
+  }, []);
 
-  /* ============ RENDER PAGE ============ */
-  const renderPage = useCallback(async () => {
+  const requestRedraw = useCallback(() => {
+    cancelAnimationFrame(rafRef.current);
+    rafRef.current = requestAnimationFrame(() => { redrawAnnotations(); redrawOverlay(); });
+  }, [redrawAnnotations, redrawOverlay]);
+
+  useEffect(() => { requestRedraw(); }, [scale, page, requestRedraw]);
+
+  /* ---------- page render — SEQ-GUARDED (zoom race fix) ---------- */
+  useEffect(() => {
     if (!pdfDoc) return;
-    const pdfCanvas = pdfCanvasRef.current;
-    const editCanvas = editCanvasRef.current;
-    const drawCanvas = drawCanvasRef.current;
-    const textLayer = textLayerRef.current;
-    if (!pdfCanvas || !editCanvas || !drawCanvas || !textLayer) return;
+    const my = ++seqRef.current;
+    const alive = () => seqRef.current === my;
+    let dead = false;
 
-    setLoading(true);
-    try {
-      setStatusMsg("Rendering page...");
-      const page = await pdfDoc.getPage(currentPage);
-      const dpr = getDpr();
-      const cssViewport = page.getViewport({ scale });
-      const devViewport = page.getViewport({ scale: scale * dpr });
+    (async () => {
+      const base = baseRef.current, ann = annRef.current, ov = overlayRef.current;
+      if (!base || !ann || !ov) return;
+      setLoading(true); setStatus("Rendering...");
+      try {
+        if (renderTaskRef.current) { renderTaskRef.current.cancel(); renderTaskRef.current = null; }
+        const pg = await pdfDoc.getPage(page);
+        if (dead || !alive()) return;
 
-      [pdfCanvas, editCanvas, drawCanvas].forEach((c) => {
-        c.width = Math.floor(devViewport.width);
-        c.height = Math.floor(devViewport.height);
-        c.style.width = `${cssViewport.width}px`;
-        c.style.height = `${cssViewport.height}px`;
-      });
-      textLayer.style.width = `${cssViewport.width}px`;
-      textLayer.style.height = `${cssViewport.height}px`;
+        const dpr = getDpr();
+        const css = pg.getViewport({ scale });
+        const dev = pg.getViewport({ scale: scale * dpr });
+        const v1 = pg.getViewport({ scale: 1 });
+        v1Ref.current = v1;
 
-      if (renderTaskRef.current) { renderTaskRef.current.cancel(); renderTaskRef.current = null; }
+        /* sizes + viewport applied atomically for ALL layers */
+        [base, ann, ov].forEach((c) => {
+          c.width = Math.floor(dev.width); c.height = Math.floor(dev.height);
+          c.style.width = `${css.width}px`; c.style.height = `${css.height}px`;
+        });
 
-      const ctx = pdfCanvas.getContext("2d");
-      if (ctx) {
-        const task = (page as any).render({ canvas: pdfCanvas, canvasContext: ctx, viewport: devViewport });
+        const ctx = base.getContext("2d")!;
+        const task = (pg as any).render({ canvas: base, canvasContext: ctx, viewport: dev });
         renderTaskRef.current = task;
-        try { await task.promise; } catch (err: any) { if (err?.name === "RenderingCancelledException") return; }
+        try { await task.promise; } catch (e: any) { if (e?.name === "RenderingCancelledException") return; }
         renderTaskRef.current = null;
-      }
+        if (dead || !alive()) return;
 
-      setStatusMsg("Extracting text layer...");
-      const textContent = await page.getTextContent();
-      const rawItems: any[] = textContent.items as any[];
-      const items: TextItem[] = [];
-      const spans: Record<string, HTMLSpanElement> = {};
-      textLayer.innerHTML = "";
-
-      rawItems.forEach((item, i) => {
-        if (!item || typeof item.str !== "string" || item.str.trim() === "") return;
-        const tr = item.transform;
-        if (!tr) return;
-        const pdfX = tr[4];
-        const pdfY = tr[5];
-        const pdfFontSize = Math.hypot(tr[0], tr[1]) || 10;
-        const [vx, vy] = cssViewport.convertToViewportPoint(pdfX, pdfY);
-        const vfs = pdfFontSize * scale;
-        const vw = (item.width || 0) * scale;
-
-        items.push({
-          id: `${currentPage}-${i}`, str: item.str,
-          pdfX, pdfY, pdfFontSize, pdfWidth: item.width || 0,
-          viewportX: vx, viewportY: vy, viewportFontSize: vfs, width: vw,
-          fontName: item.fontName || "TimesNewRoman", color: "#000000",
-          pageIndex: currentPage - 1, isOcr: false,
+        /* native text (primary) */
+        setStatus("Extracting native text...");
+        const tc = await pg.getTextContent();
+        if (dead || !alive()) return;
+        const natives: TextItem[] = [];
+        (tc.items as any[]).forEach((it, i) => {
+          if (!it || typeof it.str !== "string" || !it.str.trim() || !it.transform) return;
+          const tr = it.transform;
+          const tx = pdfjsLib.Util.transform(v1.transform, tr);
+          const fs = Math.hypot(tr[0], tr[1]) || 10;
+          natives.push({
+            id: `nat-${page}-${i}`,
+            str: it.str,
+            pageX: tx[4], pageY: tx[5],
+            pageWidth: it.width || 0, pageHeight: fs * 1.35,
+            fontSize: fs,
+            fontName: it.fontName || "TimesNewRoman",
+            isOcr: false,
+            pageIndex: page - 1,
+            ux: tr[4], uy: tr[5],
+          });
         });
 
-        const span = document.createElement("span");
-        span.style.left = `${vx}px`;
-        span.style.top = `${vy - vfs}px`;
-        span.style.fontSize = `${vfs}px`;
-        span.style.fontFamily = `"${mapPdfFontToWeb(item.fontName)}", serif`;
-        span.style.pointerEvents = "none";
-        span.textContent = item.str;
-        textLayer.appendChild(span);
-        spans[`${currentPage}-${i}`] = span;
-      });
-
-      /* ---------- OCR ---------- */
-      let ocrWords = ocrCacheRef.current[currentPage];
-      if (!ocrWords) {
-        setStatusMsg("Scanning page with OCR...");
-        try {
-          const ocrScale = 3;
-          const ocrViewport = page.getViewport({ scale: ocrScale });
-          const off = document.createElement("canvas");
-          off.width = Math.floor(ocrViewport.width);
-          off.height = Math.floor(ocrViewport.height);
-          const octx = off.getContext("2d");
-          if (octx) {
-            await (page as any).render({ canvas: off, canvasContext: octx, viewport: ocrViewport }).promise;
-            const worker = await getOcrWorker();
-            const { data } = await worker.recognize(off, {}, { text: true, blocks: true, hocr: true, tsv: false });
-            const raw = extractOcrWords(data);
-            ocrWords = raw
-              .filter((w) => w.conf >= 30)
-              .map((w) => ({
-                text: w.text,
-                x: w.x0 / ocrScale,
-                yTop: w.y0 / ocrScale,
-                w: (w.x1 - w.x0) / ocrScale,
-                h: (w.y1 - w.y0) / ocrScale,
-              }))
-              .filter((w) => !items.some((n) => {
-                const nx0 = n.pdfX - 1, nx1 = n.pdfX + (n.pdfWidth || 0) + 1;
-                const ny0 = n.pdfY - n.pdfFontSize, ny1 = n.pdfY + n.pdfFontSize * 0.3;
-                return !(w.x + w.w < nx0 || w.x > nx1 || w.yTop + w.h < ny0 || w.yTop > ny1);
-              }));
-            ocrCacheRef.current[currentPage] = ocrWords;
-            setOcrError("");
+        /* OCR fallback (triple-pass) only when native poor */
+        let ocr = ocrCacheRef.current[page];
+        if (!ocr) {
+          if (natives.length >= NATIVE_MIN_ITEMS) {
+            ocr = [];
+            ocrCacheRef.current[page] = ocr;
+          } else {
+            try {
+              const OS = 4;
+              const ovv = pg.getViewport({ scale: OS });
+              const off = document.createElement("canvas");
+              off.width = Math.floor(ovv.width); off.height = Math.floor(ovv.height);
+              await (pg as any).render({ canvas: off, canvasContext: off.getContext("2d")!, viewport: ovv }).promise;
+              if (dead || !alive()) return;
+              const worker = await getOcrWorker();
+              const words = await runOcrPasses(worker, off, (m) => { if (alive()) setStatus(m); });
+              if (dead || !alive()) return;
+              ocr = processOcr(words, OS, page - 1, natives).map((t) => {
+                const u = U({ x: t.pageX, y: t.pageY });
+                return { ...t, ux: u.x, uy: u.y };
+              });
+              ocrCacheRef.current[page] = ocr;
+            } catch (e) {
+              console.error("OCR failed", e);
+              ocr = [];
+            }
           }
-        } catch (ocrErr: any) {
-          console.error("OCR failed:", ocrErr);
-          setOcrError("OCR error: " + (ocrErr?.message || ocrErr));
-          ocrWords = [];
         }
+        if (dead || !alive()) return;
+        setOcrCount(ocr.length);
+        textItemsRef.current = [...natives, ...ocr];
+        requestRedraw();
+      } catch (e) {
+        console.error(e);
+      } finally {
+        if (alive()) { setLoading(false); setStatus(""); }
       }
+    })();
+    return () => { dead = true; };
+  }, [pdfDoc, page, scale, requestRedraw, U]);
 
-      const calCtx = editCanvas.getContext("2d");
-      (ocrWords || []).forEach((w, idx) => {
-        const hCss = Math.max(4, w.h * scale);
-        let fsCss = hCss * 1.4;
-        let ascentCss = hCss * 0.8;
-        if (calCtx) {
-          calCtx.font = `10px "Times New Roman", serif`;
-          const m = calCtx.measureText("0123456789.");
-          const h10 = (m.actualBoundingBoxAscent + m.actualBoundingBoxDescent) || 7;
-          fsCss = (10 * hCss) / h10;
-          ascentCss = (m.actualBoundingBoxAscent / h10) * hCss;
-        }
-        const vx = w.x * scale;
-        const vyBaseline = w.yTop * scale + ascentCss;
-        items.push({
-          id: `${currentPage}-ocr-${idx}`, str: w.text,
-          pdfX: w.x, pdfY: vyBaseline / scale, pdfFontSize: fsCss / scale, pdfWidth: w.w,
-          viewportX: vx, viewportY: vyBaseline, viewportFontSize: fsCss, width: w.w * scale,
-          fontName: "TimesNewRoman", color: "#000000",
-          pageIndex: currentPage - 1, isOcr: true,
-        });
-      });
+  /* ---------- coordinates ---------- */
+  const toPdf = (e: { clientX: number; clientY: number }): Pt => {
+    const r = baseRef.current!.getBoundingClientRect();
+    return { x: (e.clientX - r.left) / scaleRef.current, y: (e.clientY - r.top) / scaleRef.current };
+  };
+  const tol = () => 4 / scaleRef.current;
 
-      setOcrCount((ocrWords || []).length);
-      textSpansRef.current = spans;
-      textItemsRef.current = items;
-
-      const editedIds = new Set(docRef.current.edits.map((e) => e.itemId));
-      Object.entries(spans).forEach(([id, span]) => {
-        if (editedIds.has(id)) span.style.display = "none";
-      });
-
-      redrawEdits();
-      redrawStrokes();
-      setStatusMsg("");
-    } catch (err) {
-      console.error("renderPage error:", err);
-      setStatusMsg("");
-    } finally {
-      setLoading(false);
-    }
-  }, [pdfDoc, currentPage, scale, redrawEdits, redrawStrokes]);
-
-  useEffect(() => { if (pdfDoc) renderPage(); }, [pdfDoc, currentPage, scale, renderPage]);
-  useEffect(() => { redrawEdits(); redrawStrokes(); }, [doc, redrawEdits, redrawStrokes]);
-  useEffect(() => { redrawStrokes(); }, [currentStroke, currentShape, redrawStrokes]);
-  useEffect(() => { setEditingText(null); setHoverItem(null); }, [currentPage]);
-
-  /* ============ HIT-TEST ============ */
-  const findItemAt = (x: number, y: number): TextItem | null => {
+  const findTextItem = (pt: Pt): TextItem | null => {
     const items = textItemsRef.current;
     for (let i = items.length - 1; i >= 0; i--) {
-      const it = items[i];
-      const w = it.width > 0 ? it.width : it.str.length * it.viewportFontSize * 0.5;
-      const top = it.viewportY - it.viewportFontSize;
-      const h = it.viewportFontSize * 1.35;
-      if (x >= it.viewportX - 2 && x <= it.viewportX + w + 2 && y >= top - 2 && y <= top + h + 2) return it;
+      const t = items[i];
+      const w = t.pageWidth > 0 ? t.pageWidth : t.str.length * t.fontSize * 0.5;
+      if (pt.x >= t.pageX - 1 && pt.x <= t.pageX + w + 1 &&
+        pt.y >= t.pageY - t.fontSize && pt.y <= t.pageY - t.fontSize + t.pageHeight) return t;
     }
     return null;
   };
 
-  const getPos = (e: React.MouseEvent) => {
-    const canvas = pdfCanvasRef.current;
-    if (!canvas) return { x: 0, y: 0 };
-    const rect = canvas.getBoundingClientRect();
-    return { x: e.clientX - rect.left, y: e.clientY - rect.top };
+  /* ---------- editing ---------- */
+  const openReplace = (item: TextItem) => {
+    const existing = docRef.current.edits.find((e) => e.itemId === item.id);
+    setEditing({ mode: "replace", item });
+    setInputVal(existing ? existing.newText : item.str);
   };
 
-  /* ============ EDIT (FIX: dubara click par edited value) ============ */
-  const confirmEdit = () => {
-    if (!editingText) return;
-    if (editValue.trim() !== "" && editValue !== editingText.str) {
-      const edit: TextEdit = {
-        itemId: editingText.id,
-        pageIndex: editingText.pageIndex,
-        originalText: editingText.str,
-        newText: editValue,
-        pdfX: editingText.pdfX,
-        pdfY: editingText.pdfY,
-        pdfFontSize: editingText.pdfFontSize,
-        pdfWidth: editingText.pdfWidth,
-        fontName: editingText.fontName,
-        color: editingText.color,
+  const finalizeEditing = useCallback(() => {
+    const ed = editRef.current;
+    if (!ed) return;
+    const val = inputValRef.current;
+    setEditing(null);
+    if (ed.mode === "replace") {
+      const it = ed.item;
+      if (!val.trim() || val === it.str) return;
+      const edit = {
+        id: uid(), itemId: it.id, pageIndex: it.pageIndex,
+        originalText: it.str, newText: val,
+        pageX: it.pageX, pageY: it.pageY,
+        pageWidth: it.pageWidth, pageHeight: it.pageHeight,
+        fontSize: it.fontSize, fontName: it.fontName, color: "#000000",
+        ux: it.ux ?? it.pageX, uy: it.uy ?? it.pageY,
       };
-      const prevEdits = docRef.current.edits;
-      const exists = prevEdits.some((ed) => ed.itemId === editingText.id);
-      const edits = exists
-        ? prevEdits.map((ed) => (ed.itemId === editingText.id ? edit : ed))  /* REPLACE */
-        : [...prevEdits, edit];                                              /* ADD */
-      commit({ ...docRef.current, edits });
-    }
-    setEditingText(null);
-    setEditValue("");
-  };
-  const cancelEdit = () => { setEditingText(null); setEditValue(""); };
-
-  /* ============ MOUSE ============ */
-  const handleMouseDown = (e: React.MouseEvent) => {
-    const tool = activeToolRef.current;
-    if (tool === "pan") { setIsPanning(true); setPanStart({ x: e.clientX - panOffset.x, y: e.clientY - panStart.y }); return; }
-    if (tool === "draw" || tool === "highlight") {
-      setIsDrawing(true);
-      const pos = getPos(e);
-      setCurrentStroke({
-        points: [pos],
-        color: tool === "draw" ? drawColor : highlightColor,
-        width: tool === "draw" ? 2 : 18,
-        opacity: tool === "draw" ? 1 : 0.3,
-        pageIndex: currentPage - 1,
+      const prev = docRef.current.edits;
+      const exists = prev.some((e) => e.itemId === it.id);
+      history.set({
+        ...docRef.current,
+        edits: exists ? prev.map((e) => (e.itemId === it.id ? { ...edit, id: e.id } : e)) : [...prev, edit],
       });
-      return;
-    }
-    if (tool === "shape") {
-      const pos = getPos(e);
-      setShapeStart(pos);
-      setCurrentShape({ x: pos.x, y: pos.y, w: 0, h: 0, color: shapeColor, pageIndex: currentPage - 1 });
-    }
-  };
-
-  const handleMouseMove = (e: React.MouseEvent) => {
-    const tool = activeToolRef.current;
-    if (tool === "pan" && isPanning) { setPanOffset({ x: e.clientX - panStart.x, y: e.clientY - panStart.y }); return; }
-    const pos = getPos(e);
-    if (tool === "select") {
-      const found = findItemAt(pos.x, pos.y);
-      setHoverItem((prev) => (prev?.id === found?.id ? prev : found));
-      return;
-    }
-    if (isDrawing && currentStroke) setCurrentStroke({ ...currentStroke, points: [...currentStroke.points, pos] });
-    if (shapeStart && currentShape) {
-      setCurrentShape({
-        ...currentShape,
-        x: Math.min(shapeStart.x, pos.x), y: Math.min(shapeStart.y, pos.y),
-        w: Math.abs(pos.x - shapeStart.x), h: Math.abs(pos.y - shapeStart.y),
+    } else if (ed.mode === "add") {
+      if (!val.trim()) return;
+      const x = ed.x, y = ed.y + textSizeRef.current * 0.8;
+      history.set({
+        ...docRef.current,
+        objects: [...docRef.current.objects, attachUser({
+          id: uid(), pageIndex: pageRef.current - 1, color: colorRef.current,
+          type: "text", x, y,
+          text: val, fontSize: textSizeRef.current, fontName: fontNameRef.current,
+        })],
+      });
+    } else {
+      if (!val.trim()) return;
+      history.set({
+        ...docRef.current,
+        objects: docRef.current.objects.map((o) => (o.id === ed.id && o.type === "text" ? { ...o, text: val } : o)),
       });
     }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [attachUser]);
+
+  /* ---------- pointer engine ---------- */
+  const onPointerDown = (e: React.PointerEvent) => {
+    if ((e.target as HTMLElement).closest("[data-ui]")) return;
+    if (editRef.current) { finalizeEditing(); return; }
+    wrapRef.current?.setPointerCapture(e.pointerId);
+    const pt = toPdf(e);
+    const t = toolRef.current;
+    const pi = pageRef.current - 1;
+    const wPdf = strokePx / scaleRef.current;
+
+    if (t === "pan") { actionRef.current = { kind: "pan", sx: e.clientX, sy: e.clientY, ox: pan.x, oy: pan.y }; return; }
+    if (t === "draw" || t === "highlight") {
+      actionRef.current = {
+        kind: "stroke",
+        obj: { id: uid(), pageIndex: pi, color, type: t, points: [pt], width: t === "draw" ? wPdf : 14 / scaleRef.current },
+      };
+      requestRedraw(); return;
+    }
+    if (t === "rect" || t === "ellipse") {
+      actionRef.current = { kind: "shape", anchor: pt, obj: { id: uid(), pageIndex: pi, color, type: t, x: pt.x, y: pt.y, w: 0, h: 0, width: wPdf } };
+      requestRedraw(); return;
+    }
+    if (t === "line" || t === "arrow") {
+      actionRef.current = { kind: "shape", anchor: pt, obj: { id: uid(), pageIndex: pi, color, type: t, x1: pt.x, y1: pt.y, x2: pt.x, y2: pt.y, width: wPdf } };
+      requestRedraw(); return;
+    }
+    if (t === "eraser") {
+      const hit = hitObject(docRef.current.objects.filter((o) => o.pageIndex === pi), pt, tol());
+      if (hit) history.set({ ...docRef.current, objects: docRef.current.objects.filter((o) => o.id !== hit.id) });
+      return;
+    }
+    if (t === "text") { setEditing({ mode: "add", x: pt.x, y: pt.y }); setInputVal(""); return; }
+
+    const objs = docRef.current.objects.filter((o) => o.pageIndex === pi);
+    const sel = selRef.current ? objs.find((o) => o.id === selRef.current) : undefined;
+    if (sel) {
+      const h = hitHandle(sel, pt, tol());
+      if (h) { actionRef.current = { kind: "resize", id: sel.id, handle: h, orig: sel }; return; }
+    }
+    const hit = hitObject(objs, pt, tol());
+    if (hit) { setSelectedId(hit.id); actionRef.current = { kind: "move", id: hit.id, start: pt, orig: hit }; return; }
+    const ti = findTextItem(pt);
+    if (ti) { openReplace(ti); return; }
+    setSelectedId(null);
   };
 
-  const handleMouseUp = () => {
-    if (isPanning) setIsPanning(false);
-    if (isDrawing && currentStroke) {
-      if (currentStroke.points.length > 1) commit({ ...docRef.current, strokes: [...docRef.current.strokes, currentStroke] });
-      setCurrentStroke(null);
-      setIsDrawing(false);
+  const onPointerMove = (e: React.PointerEvent) => {
+    const a = actionRef.current;
+    if (!a) {
+      if (toolRef.current === "select") {
+        const pt = toPdf(e);
+        const pi = pageRef.current - 1;
+        const o = hitObject(docRef.current.objects.filter((x) => x.pageIndex === pi), pt, tol());
+        const b = o ? bboxOf(o) : (() => {
+          const t = findTextItem(pt);
+          return t ? { x: t.pageX, y: t.pageY - t.fontSize, w: t.pageWidth || t.str.length * t.fontSize * 0.5, h: t.pageHeight } : null;
+        })();
+        setHoverBox(b);
+      }
+      return;
     }
-    if (shapeStart && currentShape) {
-      if (currentShape.w > 5 && currentShape.h > 5) commit({ ...docRef.current, shapes: [...docRef.current.shapes, currentShape] });
-      setCurrentShape(null);
-      setShapeStart(null);
+    if (a.kind === "pan") { setPan({ x: a.ox + e.clientX - a.sx, y: a.oy + e.clientY - a.sy }); return; }
+    const pt = toPdf(e);
+    if (a.kind === "stroke") {
+      const last = a.obj.points[a.obj.points.length - 1];
+      if (Math.hypot(pt.x - last.x, pt.y - last.y) > 0.5 / scaleRef.current) {
+        a.obj = { ...a.obj, points: [...a.obj.points, pt] };
+        requestRedraw();
+      }
+      return;
     }
+    if (a.kind === "shape") {
+      if (a.obj.type === "rect" || a.obj.type === "ellipse") {
+        a.obj = { ...a.obj, x: Math.min(a.anchor.x, pt.x), y: Math.min(a.anchor.y, pt.y), w: Math.abs(pt.x - a.anchor.x), h: Math.abs(pt.y - a.anchor.y) };
+      } else if (a.obj.type === "line" || a.obj.type === "arrow") {
+        a.obj = { ...a.obj, x2: pt.x, y2: pt.y };
+      }
+      requestRedraw(); return;
+    }
+    if (a.kind === "move") { a.cur = moveObject(a.orig, pt.x - a.start.x, pt.y - a.start.y); requestRedraw(); return; }
+    if (a.kind === "resize") { a.cur = resizeObject(a.orig, a.handle, pt); requestRedraw(); return; }
   };
 
-  /* FIX: edited text pe click karne par edited value khulti hai */
-  const handleClick = (e: React.MouseEvent) => {
-    if (activeToolRef.current !== "select") return;
-    if ((e.target as HTMLElement).tagName === "INPUT") return;
-    const pos = getPos(e);
-    const item = findItemAt(pos.x, pos.y);
-    if (item) {
-      const existing = docRef.current.edits.find((ed) => ed.itemId === item.id);
-      setEditingText(item);
-      setEditValue(existing ? existing.newText : item.str);
+  const onPointerUp = () => {
+    const a = actionRef.current;
+    actionRef.current = null;
+    if (!a) return;
+    if (a.kind === "stroke" && a.obj.points.length > 1) {
+      history.set({ ...docRef.current, objects: [...docRef.current.objects, attachUser(a.obj)] });
+      setSelectedId(a.obj.id);
+    } else if (a.kind === "shape") {
+      const o = a.obj;
+      const ok = o.type === "rect" || o.type === "ellipse"
+        ? o.w > 2 && o.h > 2
+        : Math.hypot((o as any).x2 - (o as any).x1, (o as any).y2 - (o as any).y1) > 2;
+      if (ok) {
+        const fin = attachUser(o);
+        history.set({ ...docRef.current, objects: [...docRef.current.objects, fin] });
+        setSelectedId(o.id);
+      }
+    } else if ((a.kind === "move" || a.kind === "resize") && a.cur) {
+      const cur = attachUser(a.cur);
+      history.set({ ...docRef.current, objects: docRef.current.objects.map((o) => (o.id === a.id ? cur : o)) });
     }
+    requestRedraw();
   };
 
-  /* ============ SAVE ============ */
-  const handleSave = async () => {
-    setLoading(true);
-    setStatusMsg("Saving PDF...");
+  const onDoubleClick = (e: React.MouseEvent) => {
+    if (toolRef.current !== "select") return;
+    if ((e.target as HTMLElement).closest("[data-ui]")) return;
+    const pt = toPdf(e);
+    const hit = hitObject(docRef.current.objects.filter((o) => o.pageIndex === pageRef.current - 1), pt, tol());
+    if (hit && hit.type === "text") { setEditing({ mode: "obj", id: hit.id }); setInputVal(hit.text); }
+  };
+
+  /* ---------- keyboard ---------- */
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      const tag = (e.target as HTMLElement).tagName;
+      const inInput = tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT";
+      if (e.key === "Escape") {
+        if (editRef.current) setEditing(null);
+        else { setSelectedId(null); setHoverBox(null); }
+        return;
+      }
+      if (inInput) return;
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "z" && !e.shiftKey) { e.preventDefault(); history.undo(); return; }
+      if ((e.ctrlKey || e.metaKey) && (e.key.toLowerCase() === "y" || (e.shiftKey && e.key.toLowerCase() === "z"))) { e.preventDefault(); history.redo(); return; }
+      if ((e.key === "Delete" || e.key === "Backspace") && selRef.current) {
+        history.set({ ...docRef.current, objects: docRef.current.objects.filter((o) => o.id !== selRef.current) });
+        return;
+      }
+      const map: Record<string, ToolId> = { v: "select", h: "pan", t: "text", d: "draw", l: "highlight", r: "rect", o: "ellipse", n: "line", a: "arrow", e: "eraser" };
+      const t = map[e.key.toLowerCase()];
+      if (t && !e.ctrlKey && !e.metaKey) setTool(t);
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [history]);
+
+  /* ---------- save ---------- */
+  const save = async () => {
+    setLoading(true); setStatus("Saving...");
     try {
-      const buffer = await file.arrayBuffer();
-      const pdfDocLib = await PDFDocument.load(buffer);
-      const pages = pdfDocLib.getPages();
-
-      const fontCache: Record<string, any> = {};
-      const getFont = async (fontName: string) => {
-        if (!fontCache[fontName]) {
-          const clean = fontName.toLowerCase();
-          if (clean.includes("arial") || clean.includes("helvetic")) fontCache[fontName] = await pdfDocLib.embedFont(StandardFonts.Helvetica);
-          else if (clean.includes("courier")) fontCache[fontName] = await pdfDocLib.embedFont(StandardFonts.Courier);
-          else fontCache[fontName] = await pdfDocLib.embedFont(StandardFonts.TimesRoman);
-        }
-        return fontCache[fontName];
-      };
-
-      for (const edit of doc.edits) {
-        const page = pages[edit.pageIndex];
-        if (!page) continue;
-        const font = await getFont(edit.fontName);
-        page.drawRectangle({
-          x: edit.pdfX - 1,
-          y: edit.pdfY - edit.pdfFontSize * 0.3,
-          width: edit.pdfWidth + 2,
-          height: edit.pdfFontSize * 1.5,
-          color: rgb(1, 1, 1),
-        });
-        page.drawText(edit.newText, {
-          x: edit.pdfX,
-          y: edit.pdfY,
-          size: edit.pdfFontSize,
-          font,
-          color: hexToRgb(edit.color),
-        });
-      }
-
-      for (const s of doc.strokes) {
-        const page = pages[s.pageIndex];
-        if (!page) continue;
-        const { height } = page.getSize();
-        for (let i = 1; i < s.points.length; i++) {
-          page.drawLine({
-            start: { x: s.points[i - 1].x / scale, y: height - s.points[i - 1].y / scale },
-            end: { x: s.points[i].x / scale, y: height - s.points[i].y / scale },
-            thickness: s.width / scale,
-            color: hexToRgb(s.color),
-            opacity: s.opacity,
-          });
-        }
-      }
-
-      for (const sh of doc.shapes) {
-        const page = pages[sh.pageIndex];
-        if (!page) continue;
-        const { height } = page.getSize();
-        page.drawRectangle({
-          x: sh.x / scale,
-          y: height - (sh.y + sh.h) / scale,
-          width: sh.w / scale,
-          height: sh.h / scale,
-          borderColor: hexToRgb(sh.color),
-          borderWidth: 2 / scale,
-        });
-      }
-
-      const modifiedBytes = await pdfDocLib.save();
-      const blob = new Blob([modifiedBytes as any], { type: "application/pdf" });
+      const buf = await file.arrayBuffer();
+      const blob = await exportPdf(buf, docRef.current);
       const url = URL.createObjectURL(blob);
       const a = document.createElement("a");
-      a.href = url;
-      a.download = `edited_${file.name}`;
-      a.click();
+      a.href = url; a.download = `edited_${file.name}`; a.click();
       URL.revokeObjectURL(url);
-      alert("✅ PDF saved successfully!");
-    } catch (err) {
-      console.error("Save error:", err);
-      alert("Save failed: " + (err as Error).message);
-    } finally {
-      setLoading(false);
-      setStatusMsg("");
-    }
+    } catch (e: any) {
+      console.error(e); alert("Save failed: " + e.message);
+    } finally { setLoading(false); setStatus(""); }
   };
 
-  /* ============ UI ============ */
-  const getCursor = () => {
-    switch (activeTool) {
-      case "pan": return isPanning ? "grabbing" : "grab";
-      case "draw": case "highlight": case "shape": return "crosshair";
-      default: return "text";
+  /* ---------- inline input geometry (screen = page × zoom) ---------- */
+  const inputStyle = (): React.CSSProperties => {
+    const s = scale;
+    if (editing?.mode === "replace") {
+      const it = editing.item;
+      return {
+        left: it.pageX * s - 2, top: (it.pageY - it.fontSize) * s - 3,
+        fontSize: it.fontSize * s, fontFamily: `"${mapPdfFontToWeb(it.fontName)}", serif`,
+        width: Math.max(it.pageWidth * s + 40, 90),
+      };
     }
+    if (editing?.mode === "add") {
+      return { left: editing.x * s, top: editing.y * s, fontSize: textSize * s, fontFamily: `"${textFont}", serif`, width: 160 };
+    }
+    const o = doc.objects.find((x) => x.id === (editing as any)?.id);
+    if (o && o.type === "text") {
+      return {
+        left: o.x * s - 2, top: (o.y - o.fontSize) * s - 3,
+        fontSize: o.fontSize * s, fontFamily: `"${mapPdfFontToWeb(o.fontName)}", serif`, width: 160,
+      };
+    }
+    return { left: 0, top: 0 };
   };
+
+  const cursor = tool === "pan" ? "grab" : tool === "select" ? "default" : "crosshair";
 
   return (
-    <>
-      {loading && (
-        <div className="loading-overlay"><div className="spinner" /> {statusMsg || "Processing..."}</div>
-      )}
+    <div className="editor-root">
+      <Toolbar
+        tool={tool} onTool={setTool}
+        canUndo={history.canUndo} canRedo={history.canRedo}
+        onUndo={history.undo} onRedo={history.redo}
+        scale={scale} onZoom={(d) => setScale((s) => clamp(s + d, 0.5, 4))}
+        page={page} pages={pages} onPage={(d) => setPage((p) => clamp(p + d, 1, pages))}
+        color={color} onColor={setColor}
+        strokePx={strokePx} onStrokePx={setStrokePx}
+        textFont={textFont} onTextFont={setTextFont}
+        textSize={textSize} onTextSize={setTextSize}
+        ocrCount={ocrCount}
+        debug={debug} onDebug={() => setDebug((d) => !d)}
+        onSave={save} onNew={onReset}
+      />
 
-      <div className="toolbar">
-        <div className="toolbar-group">
-          <button className={`tool-btn ${activeTool === "select" ? "active" : ""}`} onClick={() => setActiveTool("select")} title="Text select & edit">↖ Select</button>
-          <button className={`tool-btn ${activeTool === "pan" ? "active" : ""}`} onClick={() => setActiveTool("pan")} title="Move page">✋ Pan</button>
-        </div>
+      {loading && <div className="overlay-load" data-ui><div className="spin" />{status || "Processing..."}</div>}
 
-        <div className="toolbar-group">
-          <button className="tool-btn" onClick={undo} disabled={hi === 0} title="Undo (Ctrl+Z)">↩️ Undo</button>
-          <button className="tool-btn" onClick={redo} disabled={hi >= hist.length - 1} title="Redo (Ctrl+Y)">↪️ Redo</button>
-        </div>
-
-        <div className="toolbar-group">
-          <button className={`tool-btn ${activeTool === "draw" ? "active" : ""}`} onClick={() => setActiveTool("draw")}>✏️ Draw</button>
-          {activeTool === "draw" && <input type="color" value={drawColor} onChange={(e) => setDrawColor(e.target.value)} />}
-          <button className={`tool-btn ${activeTool === "highlight" ? "active" : ""}`} onClick={() => setActiveTool("highlight")}>🖍 Highlight</button>
-          {activeTool === "highlight" && <input type="color" value={highlightColor} onChange={(e) => setHighlightColor(e.target.value)} />}
-          <button className={`tool-btn ${activeTool === "shape" ? "active" : ""}`} onClick={() => setActiveTool("shape")}>▭ Shape</button>
-          {activeTool === "shape" && <input type="color" value={shapeColor} onChange={(e) => setShapeColor(e.target.value)} />}
-        </div>
-
-        <div className="toolbar-group">
-          <button className="tool-btn" onClick={() => setScale((s) => Math.max(0.5, s - 0.25))}>➖</button>
-          <span className="zoom-display">{Math.round(scale * 100)}%</span>
-          <button className="tool-btn" onClick={() => setScale((s) => Math.min(4, s + 0.25))}>➕</button>
-        </div>
-
-        <div className="toolbar-group">
-          <button className="tool-btn" onClick={() => setCurrentPage((p) => Math.max(1, p - 1))}>◀</button>
-          <span className="page-info">{currentPage} / {totalPages}</span>
-          <button className="tool-btn" onClick={() => setCurrentPage((p) => Math.min(totalPages, p + 1))}>▶</button>
-        </div>
-
-        <div className="toolbar-group" style={{ marginLeft: "auto" }}>
-          <span className="page-info">🔍 OCR: {ocrCount}</span>
-          {ocrError && <span className="page-info" style={{ color: "#ff6b6b" }}>{ocrError}</span>}
-          <button className="tool-btn primary" onClick={handleSave}>💾 Save PDF</button>
-          <button className="tool-btn" onClick={onReset}>🔄 New</button>
-        </div>
-      </div>
-
-      {editingText && (
-        <div style={{ textAlign: "center", color: "#7fb3ff", fontSize: 13, marginBottom: 8 }}>
-          ✏️ Editing: "{editingText.str}" | Font: {mapPdfFontToWeb(editingText.fontName)} | Size: ~{Math.round(editingText.pdfFontSize)} |{" "}
-          {editingText.isOcr ? "OCR detected" : "Text layer"} — Enter = update, Esc = cancel
-        </div>
-      )}
-
-      <div className="editor-container">
+      <div className="canvas-area">
         <div
-          className="pdf-wrapper"
-          style={{ transform: `translate(${panOffset.x}px, ${panOffset.y}px)`, cursor: getCursor() }}
-          onMouseDown={handleMouseDown}
-          onMouseMove={handleMouseMove}
-          onMouseUp={handleMouseUp}
-          onMouseLeave={handleMouseUp}
-          onClick={handleClick}
+          ref={wrapRef}
+          className="pdf-wrap"
+          style={{ transform: `translate(${pan.x}px, ${pan.y}px)`, cursor, touchAction: "none" }}
+          onPointerDown={onPointerDown}
+          onPointerMove={onPointerMove}
+          onPointerUp={onPointerUp}
+          onPointerCancel={onPointerUp}
+          onDoubleClick={onDoubleClick}
         >
-          <canvas ref={pdfCanvasRef} className="pdf-canvas" />
-          <canvas ref={editCanvasRef} className="edit-canvas" />
-          <div ref={textLayerRef} className="text-layer" />
-          <canvas
-            ref={drawCanvasRef}
-            className="draw-canvas"
-            style={{ pointerEvents: activeTool === "draw" || activeTool === "highlight" || activeTool === "shape" || activeTool === "pan" ? "auto" : "none" }}
-          />
+          <canvas ref={baseRef} className="layer" />
+          <canvas ref={annRef} className="layer abs" />
+          <canvas ref={overlayRef} className="layer abs" />
 
-          {hoverItem && activeTool === "select" && !editingText && (
-            <div
-              className="hover-box"
-              style={{
-                left: hoverItem.viewportX - 2,
-                top: hoverItem.viewportY - hoverItem.viewportFontSize - 2,
-                width: (hoverItem.width > 0 ? hoverItem.width : hoverItem.str.length * hoverItem.viewportFontSize * 0.5) + 6,
-                height: hoverItem.viewportFontSize * 1.35 + 4,
-              }}
-            />
-          )}
-
-          {editingText && (
-            <input
-              className="text-edit-input"
-              type="text"
-              value={editValue}
-              onChange={(e) => setEditValue(e.target.value)}
-              onKeyDown={(e) => {
-                if (e.key === "Enter") confirmEdit();
-                if (e.key === "Escape") cancelEdit();
-              }}
-              autoFocus
-              style={{
-                left: editingText.viewportX - 2,
-                top: editingText.viewportY - editingText.viewportFontSize - 2,
-                fontSize: editingText.viewportFontSize,
-                fontFamily: `"${mapPdfFontToWeb(editingText.fontName)}", serif`,
-                color: editingText.color,
-                width: Math.max(editingText.width + 40, 90),
-                height: editingText.viewportFontSize + 10,
-              }}
-            />
+          {editing && (
+            <div data-ui className="inline-edit" style={inputStyle()} onPointerDown={(e) => e.stopPropagation()}>
+              <input
+                autoFocus
+                value={inputVal}
+                onChange={(e) => setInputVal(e.target.value)}
+                onFocus={(e) => e.target.select()}
+                onKeyDown={(e) => {
+                  e.stopPropagation();
+                  if (e.key === "Enter") finalizeEditing();
+                  if (e.key === "Escape") setEditing(null);
+                }}
+              />
+            </div>
           )}
         </div>
       </div>
-    </>
+
+      <div className="statusbar" data-ui>
+        <span>{tool.toUpperCase()}{debug ? " • DEBUG" : ""}</span>
+        <span className="hint">
+          {tool === "select" ? "Click text to edit • drag objects to move • double-click text object to re-edit • Del deletes"
+            : tool === "text" ? "Click anywhere to place text • Enter commits, Esc cancels"
+            : tool === "eraser" ? "Click an annotation to delete it"
+            : "Drag to draw • Esc cancels"}
+        </span>
+        <span>Ctrl+Z undo • Ctrl+Y redo</span>
+      </div>
+    </div>
   );
 }
